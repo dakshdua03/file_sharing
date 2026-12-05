@@ -100,11 +100,12 @@
     <div id="shareBox" style="display: none; margin-top: 20px; padding: 15px; background: #0f172a; border-radius: 8px; border: 1px dashed #475569;">
       <h5 id="shareBoxTitle" style="margin-top: 0;">Share File</h5>
       <input type="hidden" id="shareFileId">
-      <div style="display: flex; gap: 10px; align-items: center;">
-        <select id="shareRecipientSelect" style="flex: 2;"></select>
-        <input type="datetime-local" id="shareExpiry" title="Optional Expiration Time" style="flex: 2;">
+      <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+        <select id="shareRecipientSelect" style="flex: 2; min-width: 180px;"></select>
+        <input type="datetime-local" id="shareExpiry" title="Optional Expiration Time" style="flex: 2; min-width: 180px;">
         <button onclick="submitShare()" style="flex: 1;">Grant Access</button>
-        <button onclick="closeShareBox()" class="secondary" style="flex: 0.5;">Cancel</button>
+        <button onclick="submitRevoke()" class="secondary" style="flex: 1; background: #991b1b; border-color: #991b1b;">Revoke Access</button>
+        <button onclick="closeShareBox()" class="outline" style="flex: 0.5;">Cancel</button>
       </div>
     </div>
   </section>
@@ -153,19 +154,21 @@ async function loadUsers() {
   updateCurrentUserView();
 }
 
-function switchUser() {
+async function switchUser() {
   const id = document.getElementById('userSelect').value;
   currentUser = users.find(u => u.id === id);
   updateCurrentUserView();
+  closeShareBox();
+  await refreshData();
 }
 
 function updateCurrentUserView() {
   if (!currentUser) return;
   document.getElementById('userSelect').value = currentUser.id;
   document.getElementById('currentUserDetails').innerHTML = `
-    Active: <strong>${currentUser.username}</strong> | 
-    Role: <span class="badge ${currentUser.role === 'professor' ? 'badge-prof' : 'badge-stud'}">${currentUser.role}</span> | 
-    ID: <code>${currentUser.id}</code>
+    Active: <strong>${escapeHtml(currentUser.username)}</strong> | 
+    Role: <span class="badge ${currentUser.role === 'professor' ? 'badge-prof' : 'badge-stud'}">${escapeHtml(currentUser.role)}</span> | 
+    ID: <code>${escapeHtml(currentUser.id)}</code>
   `;
 }
 
@@ -185,6 +188,7 @@ async function createUser() {
     currentUser = users.find(u => u.id === newUser.user_id);
     updateCurrentUserView();
     await refreshData();
+    await verifyAuditChain();
   } catch (err) {
     alert(err.message);
   }
@@ -214,39 +218,52 @@ async function handleUpload(e) {
   }
 }
 
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 async function refreshData() {
   const files = await api('/files');
   const tbody = document.getElementById('filesTableBody');
   if (files.length === 0) {
     tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: #64748b;">No files uploaded yet</td></tr>';
-    return;
+  } else {
+    tbody.innerHTML = files.map(f => {
+      const isOwner = currentUser && currentUser.id === f.owner_id;
+      return `
+        <tr>
+          <td><strong>${escapeHtml(f.original_name)}</strong></td>
+          <td><code>${escapeHtml(f.owner_name || f.owner_id.slice(0, 8))}</code></td>
+          <td><span class="badge badge-cid">${escapeHtml(f.ipfs_cid.slice(0, 16))}...</span></td>
+          <td>${f.plaintext_size}B / ${f.ciphertext_size}B</td>
+          <td>
+            <button onclick="downloadFile('${f.id}')" style="padding: 4px 10px; font-size: 0.8rem;">Decrypt & Download</button>
+            ${isOwner ? `<button onclick="openShareBox('${f.id}', ${JSON.stringify(f.original_name).replace(/"/g, '&quot;')})" class="outline" style="padding: 4px 10px; font-size: 0.8rem; margin-left: 6px;">Share / Expiry</button>` : ''}
+          </td>
+        </tr>
+      `;
+    }).join('');
   }
-
-  tbody.innerHTML = files.map(f => {
-    const isOwner = currentUser && currentUser.id === f.owner_id;
-    return `
-      <tr>
-        <td><strong>${f.original_name}</strong></td>
-        <td><code>${f.owner_name || f.owner_id.slice(0, 8)}</code></td>
-        <td><span class="badge badge-cid">${f.ipfs_cid.slice(0, 16)}...</span></td>
-        <td>${f.plaintext_size}B / ${f.ciphertext_size}B</td>
-        <td>
-          <button onclick="downloadFile('${f.id}')" style="padding: 4px 10px; font-size: 0.8rem;">Decrypt & Download</button>
-          ${isOwner ? `<button onclick="openShareBox('${f.id}', '${f.original_name}')" class="outline" style="padding: 4px 10px; font-size: 0.8rem; margin-left: 6px;">Share / Expiry</button>` : ''}
-        </td>
-      </tr>
-    `;
-  }).join('');
 
   await loadAuditLogs();
 }
 
 function openShareBox(fileId, fileName) {
   document.getElementById('shareBox').style.display = 'block';
-  document.getElementById('shareBoxTitle').innerText = `Share "${fileName}" with Time-Restricted Access`;
+  document.getElementById('shareBoxTitle').innerText = `Manage Access for "${fileName}"`;
   document.getElementById('shareFileId').value = fileId;
   const sel = document.getElementById('shareRecipientSelect');
-  sel.innerHTML = users.filter(u => u.id !== currentUser.id).map(u => `<option value="${u.id}">${u.username} (${u.role})</option>`).join('');
+  const others = users.filter(u => u.id !== currentUser.id);
+  if (others.length === 0) {
+    sel.innerHTML = '<option value="">No other users registered yet</option>';
+  } else {
+    sel.innerHTML = others.map(u => `<option value="${u.id}">${escapeHtml(u.username)} (${escapeHtml(u.role)})</option>`).join('');
+  }
 }
 
 function closeShareBox() {
@@ -256,6 +273,7 @@ function closeShareBox() {
 async function submitShare() {
   const fileId = document.getElementById('shareFileId').value;
   const recipientId = document.getElementById('shareRecipientSelect').value;
+  if (!recipientId) return alert('Register another user first to share with.');
   const expiryVal = document.getElementById('shareExpiry').value;
   const expiresAt = expiryVal ? new Date(expiryVal).toISOString() : null;
 
@@ -273,6 +291,31 @@ async function submitShare() {
     alert('Access granted with RSA envelope key wrapping and expiry policy!');
     closeShareBox();
     await refreshData();
+    await verifyAuditChain();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+async function submitRevoke() {
+  const fileId = document.getElementById('shareFileId').value;
+  const recipientId = document.getElementById('shareRecipientSelect').value;
+  if (!recipientId) return alert('Select a recipient user to revoke.');
+
+  try {
+    await api('/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        file_id: fileId,
+        owner_id: currentUser.id,
+        recipient_id: recipientId
+      })
+    });
+    alert('Access revoked immediately!');
+    closeShareBox();
+    await refreshData();
+    await verifyAuditChain();
   } catch (err) {
     alert(err.message);
   }
@@ -300,9 +343,11 @@ async function downloadFile(fileId) {
     a.remove();
     window.URL.revokeObjectURL(url);
     await refreshData();
+    await verifyAuditChain();
   } catch (err) {
     alert(`❌ Download Denied: ${err.message}`);
     await refreshData();
+    await verifyAuditChain();
   }
 }
 
