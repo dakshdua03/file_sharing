@@ -1,154 +1,123 @@
 # Secure University File Sharing System
 
-A secure academic file-sharing system built for university workflows (professors, students, and scholars) featuring **AES-256-GCM authenticated encryption**, **RSA-2048 (OAEP) envelope key wrapping**, **time-restricted access & instant revocation**, **IPFS content-addressed storage (CIDs)**, and a **SHA-256 hash-chained tamper-evident audit log**.
+> **In plain English:** Normal cloud links (like Google Drive) stay open forever for anyone who sees the link, and the cloud server can read your files. This project fixes both problems: **files are encrypted before storage, shared with an expiry timer, revocable anytime, stored by content fingerprint (IPFS CID), and tracked in a tamper-evident audit log.**
 
 ---
 
-## Project Overview
+## 1. What This Project Solves (30-Second Guide)
 
-Ordinary cloud links (such as a standard Google Drive URL) grant permanent, identity-blind access and expose plaintext files to centralized storage providers. This project addresses those risks across two semesters:
+Imagine a professor wants to share an exam paper or assignment solution with a student:
 
-### Semester 1 — Foundations, Design & Working Baseline (Current MVP)
-- **Research & Engineering Documentation:** Literature review (combining cloud CP-ABE schemes and IPFS/blockchain time-restricted sharing), Scope, Feasibility Study, IEEE 830 SRS, and Architecture/Design documentation in [`Study/`](Study/00-Start-Here.md).
-- **Working FastAPI + SQLite + Web UI Prototype (`mvp/`):**
-  1. **Role-Based Users & Keypairs (`POST /users`):** Registers users (`professor`, `student`, `admin`) and generates a 2048-bit RSA keypair per user.
-  2. **Authenticated Bulk Encryption (`POST /upload`):** Generates a fresh 256-bit symmetric key $K_c$ and 96-bit nonce per upload, encrypts files using **AES-256-GCM** (producing ciphertext + 16-byte authentication tag), and wraps $K_c$ with the owner's RSA public key.
-  3. **Hybrid Envelope Sharing (`POST /share`):** Unwraps $K_c$ using the owner's private key and re-wraps it with the recipient's RSA public key—without ever re-encrypting bulk ciphertexts.
-  4. **Time-Restricted Access & Instant Revocation (`POST /revoke`):** Enforces UTC `expires_at` timestamps and immediate owner revocation (`revoked = 1`), returning HTTP `403 Forbidden` once expired or revoked.
-  5. **IPFS Content Addressing (`mvp/ipfs.py`):** Generates deterministic `bafybei...` CID identifiers over encrypted payloads, caches ciphertexts locally by CID (`mvp/storage/ipfs/`), and supports remote pinning via Pinata when `PINATA_JWT` is set.
-  6. **Tamper-Evident Audit Log (`GET /audit/logs`, `GET /audit/verify`):** Records every registration, upload, share, grant, denial, and revocation in an append-only SQLite chain where each row hashes its fields together with `prev_hash`.
-
-### Semester 2 — Advanced Research Features (Planned)
-- Upgrade 1-to-1 RSA key wrapping to **Ciphertext-Policy Attribute-Based Encryption (CP-ABE)**, add **cryptographic revocation** and **digital signatures**, deploy **Ethereum Solidity smart contracts** (Hardhat/Sepolia) for decentralized on-chain access control and auditing, and benchmark latency and gas overhead.
+| Problem with Normal Cloud Links | How This Project Solves It |
+| :--- | :--- |
+| Anyone with the URL can open the file forever | Access is tied to a specific user **and can expire automatically** (`expires_at`) |
+| The server / storage provider can read the file | Files are locked with **AES-256-GCM** first; storage only ever sees scrambled bytes |
+| Sharing with 10 people usually means re-encrypting 10 copies | We only wrap the tiny file key for each recipient (**RSA-2048 envelope encryption**) |
+| Hard to cut off access once someone has the link | The owner can click **Revoke** (`POST /revoke`) to block access immediately |
+| An admin could quietly delete or edit access history | Every event is linked in a **SHA-256 hash chain** (`/audit/verify` catches edits) |
 
 ---
 
-## Architecture Flow
+## 2. How It Works Step-by-Step (No Crypto Background Needed)
 
-```text
-Professor (Owner)
-   ├─► POST /users         ──► Generates RSA-2048 keypair (public + private)
-   ├─► POST /upload        ──► AES-256-GCM encrypts file with random key Kc + 96-bit nonce
-   │                           ├─► Stores ciphertext by CID (mvp/ipfs.py) ──► ipfs_cid
-   │                           └─► Wraps Kc with Owner's RSA public key (RSA-OAEP)
-   │
-   ├─► POST /share         ──► Unwraps Kc (Owner private key) ──► Re-wraps Kc for Student
-   │                           (Bulk ciphertext on IPFS is NEVER re-encrypted)
-   └─► POST /revoke        ──► Sets revoked = 1 immediately for that recipient
+Think of the system like sending a **locked steel box** with a **small strongbox** for the key:
 
-Student (Recipient)
-   └─► GET /download/{id}  ──► Checks: 1) Share exists? 2) Not revoked? 3) Now < expires_at?
-                               ├─► Unwraps Kc with Student's RSA private key
-                               ├─► Fetches ciphertext from IPFS store by CID
-                               └─► Decrypts AES-256-GCM (InvalidTag catches tampering)
+1. **Register (`POST /users`) — Everyone gets a padlock & private key**
+   - When a professor or student signs up, the system creates an **RSA-2048 keypair**: a **public key** (an open padlock anyone can lock things with) and a **private key** (only that user can unlock with it).
 
-Every Action (Success or Denied)
-   └─► audit_logs (SQLite) ──► SHA-256 hash chain: entry_hash = SHA256(... | prev_hash)
-       GET /audit/verify   ──► Traverses chain from genesis hash to verify integrity
-```
+2. **Upload (`POST /upload`) — Scramble the file, then save by fingerprint**
+   - The system creates a fresh random **AES-256-GCM key ($K_c$)** just for that file and scrambles the file bytes (adding a **16-byte integrity tag** so even a 1-bit edit is detected).
+   - That scrambled file is saved in IPFS storage under its cryptographic fingerprint (**CID**, e.g. `bafybei...`).
+   - The small AES key $K_c$ is locked using the **owner's public key** and saved in SQLite—**the raw key is never saved in plaintext**.
 
----
+3. **Share (`POST /share`) — Pass the key with a deadline**
+   - To share with a student, the owner unlocks $K_c$ with their private key and re-locks a copy of $K_c$ with the **student's public key**, along with an optional expiry date/time (`expires_at`).
+   - The big encrypted file on IPFS is **never touched or re-encrypted**.
 
-## How IPFS Peer-to-Peer Works in This Project
+4. **Download (`GET /download/{file_id}`) — Three security gates**
+   - Before decrypting, the backend checks:
+     1. Does this user have a share entry? *(If not → `403 Forbidden`)*
+     2. Has access been revoked (`revoked == 0`)? *(If revoked → `403 Forbidden`)*
+     3. Is the current UTC time before `expires_at`? *(If expired → `403 Forbidden`)*
+   - If all three pass, the student's private key unwraps $K_c$, fetches the ciphertext from IPFS by CID, verifies the 16-byte GCM tag, and returns the original file.
 
-- **Concept (Real P2P IPFS):** Instead of location URLs (`https://...`), IPFS addresses files by content hash (**CID**). Files are split into chunks in a **Merkle DAG**, located across peers via a **Distributed Hash Table (DHT)**, fetched via **Bitswap**, and kept persistent via **Pinning** (e.g., Pinata or Kubo nodes). Because IPFS is public, files **must** be encrypted beforehand so no peer holding the ciphertext can read the plaintext.
-- **Semester 1 Implementation (`mvp/ipfs.py`):**
-  - Default offline mode computes the deterministic `bafybei...` CID over the AES-GCM ciphertext and stores one local copy at `mvp/storage/ipfs/<cid>.enc` (so demos work without running a local IPFS daemon).
-  - If `PINATA_JWT` is set in your environment, `upload_encrypted()` also pins the ciphertext remotely to Pinata's distributed IPFS nodes (`https://api.pinata.cloud/pinning/pinFileToIPFS`).
+5. **Audit Log (`GET /audit/logs` & `GET /audit/verify`) — An uneditable notebook**
+   - Every action (`USER_REGISTERED`, `FILE_UPLOADED_TO_IPFS`, `FILE_SHARED`, `DOWNLOAD_GRANTED`, `DOWNLOAD_DENIED`, `ACCESS_REVOKED`) gets its own SHA-256 fingerprint computed from the event **plus the previous event's fingerprint (`prev_hash`)**.
+   - Changing or deleting any past row breaks every hash after it, which `/audit/verify` catches immediately.
 
 ---
 
-## Repository Structure & Git Slice Branches
+## 3. How IPFS Works Here (Peer-to-Peer vs. Semester 1 Demo)
 
-| Branch | Slice | Feature Added | Key Files |
-| :--- | :---: | :--- | :--- |
-| `slice-1-baseline` | 1 | Plain FastAPI + SQLite upload/download | `mvp/main.py`, `mvp/db.py`, `mvp/requirements.txt` |
-| `slice-2-encryption` | 2 | AES-256-GCM encryption & tamper check | `mvp/crypto.py`, `mvp/test_slice2.py` |
-| `slice-3-key-wrapping` | 3 | Users, RSA-2048 keypairs & envelope sharing | `mvp/test_slice3.py`, `mvp/demo_runner.py` |
-| `slice-4-expiry-revocation` | 4 | Time-based expiry (`expires_at`) & `POST /revoke` | `mvp/test_slice4.py` |
-| `slice-5-audit-log` | 5 | SHA-256 hash-chained audit log & `/audit/verify` | `mvp/test_slice5.py` |
-| `slice-6-ipfs-ui` | 6 | IPFS CID storage (`mvp/ipfs.py`) + Web Dashboard | `mvp/ipfs.py`, `mvp/templates/index.html` |
+- **How real P2P IPFS works:** Normal URLs say *where* a file sits (`server.com/file`). IPFS says *what* the file is by hashing its chunks into a **CID**. Peers across the network find who holds a CID via a **Distributed Hash Table (DHT)** and swap verified chunks directly (**Bitswap**). Because IPFS is public, we **always encrypt before uploading**—even if 100 peers store a copy, none can read it.
+- **What this Semester 1 code ([mvp/ipfs.py](mvp/ipfs.py)) does:**
+  - By default, it computes the deterministic `bafybei...` CID and stores one local copy at `mvp/storage/ipfs/<cid>.enc`, so demos work reliably offline without running an IPFS daemon.
+  - If you export `PINATA_JWT`, `upload_encrypted()` also pins the encrypted file to **Pinata's IPFS nodes**, putting it onto the real public IPFS network.
 
 ---
 
-## Terminal Commands Reference
+## 4. Two-Semester Roadmap
 
-Run commands from the project root (`/home/dakshdua/UOH/Project`) unless noted otherwise.
+- **Semester 1 (Complete — `mvp/`):** Working FastAPI + SQLite + single-page Web Dashboard prototype with AES-256-GCM encryption, RSA-2048 key wrapping, expiry & revocation, IPFS CID storage, and a SHA-256 hash-chained audit log.
+- **Semester 2 (Planned):** Upgrade 1-to-1 sharing to **Ciphertext-Policy Attribute-Based Encryption (CP-ABE)** (e.g., `Dept: CS AND Role: Student`), add cryptographic revocation and digital signatures, move access rules and audit logs onto **Ethereum Solidity smart contracts**, and run latency/gas benchmarks.
 
-### 1. Start the Web App & Dashboard (Slice 6)
+---
+
+## 5. Quick Start (Run in 2 Steps)
+
+### Step 1: Start the Web Server
+Run from the project root (`/home/dakshdua/UOH/Project`):
 ```bash
-# From project root:
 .venv/bin/python -m uvicorn --app-dir mvp main:app --reload --port 8000
-
-# Or if you are inside mvp/:
-../.venv/bin/python -m uvicorn main:app --reload --port 8000
 ```
-Open in browser:
+*(Already inside `mvp/`? Run `../.venv/bin/python -m uvicorn main:app --reload --port 8000`.)*
+
+Open in your browser:
 - **Web Dashboard:** `http://127.0.0.1:8000/`
-- **Swagger API Docs:** `http://127.0.0.1:8000/docs`
+- **Interactive API Docs (Swagger):** `http://127.0.0.1:8000/docs`
 
-*(Optional)* Enable remote Pinata pinning before starting `uvicorn`:
+### Step 2: Run the Automated Tests (Optional)
+Open a **second terminal** in `/home/dakshdua/UOH/Project` while the server runs:
 ```bash
-export PINATA_JWT="your_pinata_jwt_here"
-```
-
-### 2. Run Offline Crypto Unit Tests (No server needed)
-```bash
+# Offline crypto tests (no server needed)
 .venv/bin/python mvp/test_slice2.py
 .venv/bin/python mvp/test_slice3.py
-```
 
-### 3. Run Live End-to-End API Tests (Second terminal while `uvicorn` runs)
-```bash
+# Live API end-to-end tests (requires server running)
 python3 mvp/demo_runner.py
 python3 mvp/test_slice4.py
 python3 mvp/test_slice5.py
-```
 
-### 4. Quick `curl` Inspection Commands
-```bash
-curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/users
-curl http://127.0.0.1:8000/files
-curl http://127.0.0.1:8000/audit/logs
-curl http://127.0.0.1:8000/audit/verify
-```
-
-### 5. Run the Hands-On Cryptography Lab (`Study/Lab/`)
-```bash
+# Hands-on crypto learning scripts
 ./Study/Lab/run_all.sh
-# Or individually:
-python3 Study/Lab/01_symmetric_and_hash.py
-python3 Study/Lab/02_rsa_keys.py
-python3 Study/Lab/03_ecdsa_and_ecdh.py
-python3 Study/Lab/04_envelope_encryption.py
-python3 Study/Lab/05_secret_sharing_and_access_polynomial.py
-python3 Study/Lab/06_blockchain_and_cid.py
 ```
 
-### 6. Switch Git Branches & Maintenance
-```bash
-git branch -a
-git checkout slice-6-ipfs-ui
-python3 -m py_compile mvp/crypto.py mvp/db.py mvp/ipfs.py mvp/main.py
-ls -lh mvp/storage/ mvp/storage/ipfs/
-
-# Reset local SQLite DB & stored ciphertexts (recommended when switching to earlier slice branches):
-rm -f mvp/mvp.db mvp/storage/*.enc mvp/storage/ipfs/*.enc
-```
+*(Tip: When switching back to earlier Git slice branches with `git checkout <branch>`, run `rm -f mvp/mvp.db` first so SQLite recreates that slice's table schema cleanly.)*
 
 ---
 
-## Verified Execution Output & Explanation
+## 6. Project Structure & Git Branches
 
-### Test Summary
-1. **`mvp/test_slice2.py`:** `All Slice 2 cryptographic tests passed successfully.` — Confirms AES-256-GCM roundtrip and `InvalidTag` tamper/wrong-key detection.
-2. **`mvp/test_slice3.py`:** `All Slice 3 envelope encryption tests passed successfully.` — Confirms RSA-2048 OAEP key wrapping for authorized recipients and rejection of unauthorized unwrapping.
-3. **`mvp/demo_runner.py`:** Confirms health (`slice: "6-ipfs-ui"`), user registration, AES-GCM upload (`61B` plaintext → `77B` ciphertext with 16B GCM auth tag), `403` before sharing, `200` byte-identical decrypt after sharing, and `403` for unauthorized intruder Eve.
-4. **`mvp/test_slice4.py`:** Confirms past `expires_at` returns `403` (`link_expired`), future `expires_at` returns `200`, and `POST /revoke` immediately switches Charlie's next download to `403` (`access_revoked`).
-5. **`mvp/test_slice5.py`:** Verified **35** continuous hash-chained audit rows in `mvp.db` (Seq 1–8 from prior UI usage, Seq 9–16 from `demo_runner.py`, Seq 17–26 from `test_slice4.py`, Seq 27–35 from `test_slice5.py`).
+| Folder / Branch | Purpose |
+| :--- | :--- |
+| [`mvp/`](mvp/README.md) | Working Semester 1 FastAPI app, crypto engine, IPFS store, SQLite DB, and Web UI (`templates/index.html`) |
+| [`Study/`](Study/00-Start-Here.md) & [`Study/Lab/`](Study/Lab/README.md) | Beginner crypto primer, paper breakdowns, roadmap, and 6 runnable Python learning demos |
+| [`Downloads/`](Downloads/) & [`Papers/`](Papers/) | Research PDFs (Paper A & Paper B) and literature survey |
+| **Git Branches** | `slice-1-baseline` → `slice-2-encryption` → `slice-3-key-wrapping` → `slice-4-expiry-revocation` → `slice-5-audit-log` → `slice-6-ipfs-ui` |
 
-### `/audit/verify` Response Snapshot
+---
+
+## 7. Verified Test Results & Captured Snapshots
+
+All automated checks passed on `slice-6-ipfs-ui`:
+- **`test_slice2.py` & `test_slice3.py`:** Confirmed AES-256-GCM encryption/tamper detection (`InvalidTag`) and RSA-OAEP envelope sharing.
+- **`demo_runner.py` & `test_slice4.py`:** Confirmed unauthorized users receive `403`, authorized recipients decrypt `200 OK` byte-for-byte, expired links return `403`, and `POST /revoke` blocks access immediately.
+- **`test_slice5.py` & `/audit/verify`:** Verified **35** continuous hash-chained audit entries (`status: "VALID"`, `latest_hash: 6515b122...`) across UI uploads and all test runs, with every ciphertext stored at `plaintext_size + 16` bytes (the GCM tag) under `mvp/storage/ipfs/<cid>.enc`.
+
+<details>
+<summary><strong>Click to expand exact captured API responses (/audit/verify, /users, /files, and all 35 /audit/logs blocks)</strong></summary>
+
+### `/audit/verify` Summary
 ```json
 {
   "status": "VALID",
@@ -158,7 +127,7 @@ rm -f mvp/mvp.db mvp/storage/*.enc mvp/storage/ipfs/*.enc
 }
 ```
 
-### `/users` Sample Record
+### `/users` Sample Entry
 ```json
 {
   "id": "841874de99d74c3cbe0e1f443c4a103b",
@@ -169,9 +138,7 @@ rm -f mvp/mvp.db mvp/storage/*.enc mvp/storage/ipfs/*.enc
 }
 ```
 
-### `/files` Snapshot (Encrypted Storage with 16-Byte GCM Tag Overhead)
-Notice every ciphertext is `plaintext_size + 16` bytes (the AES-GCM authentication tag), stored in `mvp/storage/ipfs/<ipfs_cid>.enc`:
-
+### `/files` Snapshot (4 Encrypted Files)
 ```json
 [
   {
@@ -221,8 +188,7 @@ Notice every ciphertext is `plaintext_size + 16` bytes (the AES-GCM authenticati
 ]
 ```
 
-### `/audit/logs` Complete Verified Hash Chain (Entries 1–35)
-
+### `/audit/logs` Complete Verified Chain (Entries 1–35)
 ```json
 [
   {
@@ -577,3 +543,5 @@ Notice every ciphertext is `plaintext_size + 16` bytes (the AES-GCM authenticati
   }
 ]
 ```
+
+</details>
